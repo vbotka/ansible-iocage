@@ -44,18 +44,19 @@ author:
   - Keve Müller (@kevemueller)
   - Mårten Lindblad (@martenlindblad)
 requirements:
-  - lang/python >= 3.6
+  - lang/python >= 3.7
   - sysutils/iocage
 options:
   state:
     description:
       - "O(state) of the desired result."
+      - "State V(cloned) requires O(clone_from)."
       - "State V(cloned) uses C(iocage create ...) if O(clone_from) is a template."
       - "State V(cloned) uses C(iocage clone ...) if O(clone_from) is a jail."
       - "State V(absent) by default forces destruction C(iocage destroy --force name)."
-      - "V(started, stopped, restarted, get, set, exec, pkg, absent) require O(name)."
+      - "V(started, stopped, restarted, get, set, exec, pkg, absent) require O(name), unless C(--rc) is passed in O(args) for V(started, stopped)."
       - "V(started, stopped, restarted, get, set, exec, pkg) require existing jail."
-      - "V(exec, pkg) requires running jail."
+      - "V(exec, pkg) require running jail and O(cmd)."
       - "For V(basejail, thickjail, template, fetched, present) the default O(release) is C('uname -r')."
       - "For O(bupdate) the default O(release) is C('uname -r')."
       - "O(bupdate) requires existing jail if O(name) is used."
@@ -153,7 +154,7 @@ options:
       - Update the fetch to the latest patch level when B(state=fetched).
         Fetch and install binary updates when O(name) is defined. This will start the jail.
     type: bool
-    default: False
+    default: false
   components:
     description:
       - Uses a local file directory for the root directory instead of HTTP to download and/or
@@ -162,7 +163,7 @@ options:
     elements: path
     aliases: [files, component]
 notes:
-  - Supports C(check_mode).
+  - Supports C(check_mode) and C(diff) mode for property changes.
   - There is no mandatory option.
   - The module always creates facts B(iocage_releases), B(iocage_templates), B(iocage_jails), and
     B(iocage_plugins).
@@ -353,6 +354,18 @@ uuid_short:
   description: First 8 characters of I(uuid). Set as a name of the jail.
   returned: States I(present, cloned, template, basejail, thickjail) if I(name) is C(None) or empty.
   type: str
+msg:
+  description: Human-readable status message.
+  returned: always
+  type: str
+stdout:
+  description: Standard output from executed iocage command(s).
+  returned: always
+  type: str
+stderr:
+  description: Standard error from executed iocage command(s).
+  returned: always
+  type: str
 ansible_facts:
   description: Facts to add to ansible_facts.
   returned: always
@@ -379,6 +392,15 @@ ansible_facts:
       returned: always
       type: dict
       sample: {}
+    iocage_states:
+      description: List of supported module states.
+      returned: always
+      type: list
+      elements: str
+    iocage_properties:
+      description: Dictionary of properties for the requested jail.
+      returned: When O(state=get).
+      type: dict
 module_args:
   description: Information on how the module was invoked.
   returned: debug
@@ -399,17 +421,58 @@ RESTART_PROPERTIES = frozenset({
     'host_hostname',
 })
 
-
-def _all_jails_started(facts):
-    """Test all jails are started."""
-    states = {v['state'] for v in facts['iocage_jails'].values()}
-    return states == {'up'}
+UUID_RE = re.compile(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', re.IGNORECASE)
+JID_RE = re.compile(r'^(\d+|-|None)$')
 
 
-def _all_jails_stopped(facts):
-    """Test all jails are stopped."""
-    states = {v['state'] for v in facts['iocage_jails'].values()}
-    return states == {'down'}
+def _split_args(module, value, param_name):
+    """Safely split shell-style argument strings."""
+    if not value:
+        return []
+    if isinstance(value, list):
+        return value
+    try:
+        return shlex.split(value)
+    except ValueError as exc:
+        module.fail_json(msg=f"Unable to parse {param_name} '{value}': {exc}")
+
+
+def _append_output(existing, addition):
+    """Concatenate non-empty command outputs cleanly."""
+    if not addition:
+        return existing
+    if not existing:
+        return addition
+    return f"{existing.rstrip()}\n{addition}"
+
+
+def _all_jails_started(facts, rc_only=False):
+    """Test whether all (or boot=on) jails are started."""
+    jails = facts['iocage_jails'].values()
+    if rc_only:
+        jails = [v for v in jails if v.get('boot') == 'on']
+    return all(v['state'] == 'up' for v in jails)
+
+
+def _all_jails_stopped(facts, rc_only=False):
+    """Test whether all (or boot=on) jails are stopped."""
+    jails = facts['iocage_jails'].values()
+    if rc_only:
+        jails = [v for v in jails if v.get('boot') == 'on']
+    return all(v['state'] == 'down' for v in jails)
+
+
+def _normalize_prop_value(val):
+    """Normalize a property value for iocage CLI."""
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if val in ('yes', 'on', 1):
+        return "1"
+    if val in ('no', 'off', 0):
+        return "0"
+    if val == '':
+        return 'none'
+    return str(val)
 
 
 def _props_to_args(props):
@@ -418,12 +481,7 @@ def _props_to_args(props):
     for key, val in props.items():
         if val in ('-', '', None):
             continue
-        if val in ('yes', 'on', True):
-            args.append(f"{key}=1")
-        elif val in ('no', 'off', False):
-            args.append(f"{key}=0")
-        else:
-            args.append(f"{key}={val}")
+        args.append(f"{key}={_normalize_prop_value(val)}")
     return args
 
 
@@ -467,34 +525,37 @@ def _get_iocage_facts(module, iocage_path, artifact='all', name=None):
 
     if artifact in ('jails', 'templates', 'plugins'):
         _items = {}
-        try:
-            for line in out.strip('\r\n').splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                _jid = line.split('\t')[0]
-                if _jid == '---':
-                    break
-                if re.match(r'^(\d+|-|None)$', _jid):
-                    _fragments = line.split('\t')
-                    if artifact in ('jails', 'templates'):
-                        if len(_fragments) == 10:
-                            _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template', 'basejail')
-                        else:
-                            _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template')
-                        _name = _fragments[1]
-                        if _name:
-                            _items[_name] = dict(zip(_keys, _fragments))
-                            _items[_name]['properties'] = _jail_get_properties(module, iocage_path, _name)
-                    elif artifact == 'plugins':
-                        _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template', 'portal', 'doc_url')
-                        _name = _fragments[1]
-                        if _name:
-                            _items[_name] = dict(zip(_keys, _fragments))
-                else:
-                    module.fail_json(msg=f"_get_iocage_facts(artifact={artifact}):\nUnreadable stdout line from cmd '{' '.join(cmd)}':\n'{line}'")
-        except ValueError:
-            module.fail_json(msg=f"unable to parse {out}")
+        for raw_line in out.strip('\r\n').splitlines():
+            line = raw_line.strip('\r\n')
+            if not line.strip():
+                continue
+            _fragments = line.split('\t')
+            _jid = _fragments[0].strip()
+            if _jid == '---':
+                break
+            if JID_RE.match(_jid):
+                if len(_fragments) < 2:
+                    module.fail_json(
+                        msg=f"_get_iocage_facts(artifact={artifact}):\nUnreadable stdout line from cmd '{' '.join(cmd)}':\n'{line}'"
+                    )
+                if artifact in ('jails', 'templates'):
+                    if len(_fragments) >= 10:
+                        _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template', 'basejail')
+                    else:
+                        _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template')
+                    _name = _fragments[1]
+                    if _name:
+                        _items[_name] = dict(zip(_keys, _fragments))
+                        _items[_name]['properties'] = _jail_get_properties(module, iocage_path, _name)
+                elif artifact == 'plugins':
+                    _keys = ('jid', 'name', 'boot', 'state', 'type', 'release', 'ip4', 'ip6', 'template', 'portal', 'doc_url')
+                    _name = _fragments[1]
+                    if _name:
+                        _items[_name] = dict(zip(_keys, _fragments))
+            else:
+                module.fail_json(
+                    msg=f"_get_iocage_facts(artifact={artifact}):\nUnreadable stdout line from cmd '{' '.join(cmd)}':\n'{line}'"
+                )
 
         if name:
             return _items.get(name, {})
@@ -510,9 +571,9 @@ def _jail_get_properties(module, iocage_path, name):
     cmd = [iocage_path, "get", "--all", name]
     rc, out, err = module.run_command(cmd)
     if rc == 0:
-        for line in out.strip().splitlines():
-            line = line.strip()
-            if not line:
+        for line in out.strip('\r\n').splitlines():
+            line = line.strip('\r\n')
+            if not line.strip():
                 continue
             parts = line.split(':', 1)
             if len(parts) == 2:
@@ -557,12 +618,11 @@ def jail_exists(module, iocage_path, name):
     return False
 
 
-def jail_start(module, iocage_path, name, args=""):
+def jail_start(module, iocage_path, name=None, args=""):
     _changed = True
-    cmd = [iocage_path, "start"]
-    if args:
-        cmd.extend(shlex.split(args))
-    cmd.append(name)
+    cmd = [iocage_path, "start"] + _split_args(module, args, 'args')
+    if name:
+        cmd.append(name)
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -570,6 +630,8 @@ def jail_start(module, iocage_path, name, args=""):
             _command_fail(module, "Jail(s) not started.", cmd, rc, out, err)
         if name == "ALL":
             _msg = f"All jails started.\n{' '.join(cmd)}\n{out}"
+        elif not name:
+            _msg = f"Jails with boot=on started.\n{' '.join(cmd)}\n{out}"
         else:
             _msg = f"Jail '{name}' started.\n{' '.join(cmd)}\n{out}"
     else:
@@ -577,18 +639,19 @@ def jail_start(module, iocage_path, name, args=""):
         err = ""
         if name == 'ALL':
             _msg = f"All jails would start.\n{' '.join(cmd)}"
+        elif not name:
+            _msg = f"Jails with boot=on would start.\n{' '.join(cmd)}"
         else:
             _msg = f"Jail '{name}' would start.\n{' '.join(cmd)}"
 
     return _changed, _msg, out, err
 
 
-def jail_stop(module, iocage_path, name, args=""):
+def jail_stop(module, iocage_path, name=None, args=""):
     _changed = True
-    cmd = [iocage_path, "stop"]
-    if args:
-        cmd.extend(shlex.split(args))
-    cmd.append(name)
+    cmd = [iocage_path, "stop"] + _split_args(module, args, 'args')
+    if name:
+        cmd.append(name)
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -596,6 +659,8 @@ def jail_stop(module, iocage_path, name, args=""):
             _command_fail(module, "Jail(s) not stopped.", cmd, rc, out, err)
         if name == 'ALL':
             _msg = f"All jails stopped.\n{' '.join(cmd)}\n{out}"
+        elif not name:
+            _msg = f"Jails with boot=on stopped.\n{' '.join(cmd)}\n{out}"
         else:
             _msg = f"Jail '{name}' stopped.\n{' '.join(cmd)}\n{out}"
     else:
@@ -603,6 +668,8 @@ def jail_stop(module, iocage_path, name, args=""):
         err = ""
         if name == "ALL":
             _msg = f"All jails would stop.\n{' '.join(cmd)}"
+        elif not name:
+            _msg = f"Jails with boot=on would stop.\n{' '.join(cmd)}"
         else:
             _msg = f"Jail '{name}' would stop.\n{' '.join(cmd)}"
 
@@ -611,10 +678,9 @@ def jail_stop(module, iocage_path, name, args=""):
 
 def jail_restart(module, iocage_path, name, args=""):
     _changed = True
-    cmd = [iocage_path, "restart"]
-    if args:
-        cmd.extend(shlex.split(args))
-    cmd.append(name)
+    cmd = [iocage_path, "restart"] + _split_args(module, args, 'args')
+    if name:
+        cmd.append(name)
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -637,9 +703,7 @@ def jail_restart(module, iocage_path, name, args=""):
 
 def release_fetch(module, iocage_path, bupdate=False, release=None, components=None, plugin=None, args=""):
     _changed = True
-    cmd = [iocage_path, "fetch"]
-    if args:
-        cmd.extend(shlex.split(args))
+    cmd = [iocage_path, "fetch"] + _split_args(module, args, 'args')
     if bupdate:
         cmd.append("-U")
     if release:
@@ -672,11 +736,7 @@ def release_fetch(module, iocage_path, bupdate=False, release=None, components=N
 
 def jail_exec(module, iocage_path, name, user='root', _cmd='/usr/bin/true'):
     _changed = True
-    cmd = [iocage_path, "exec", "-u", user, name, "--"]
-    if isinstance(_cmd, list):
-        cmd.extend(_cmd)
-    else:
-        cmd.extend(shlex.split(_cmd))
+    cmd = [iocage_path, "exec", "-u", user, name, "--"] + _split_args(module, _cmd, 'cmd')
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -693,11 +753,7 @@ def jail_exec(module, iocage_path, name, user='root', _cmd='/usr/bin/true'):
 
 def jail_pkg(module, iocage_path, name, _cmd='info'):
     _changed = True
-    cmd = [iocage_path, "pkg", name]
-    if isinstance(_cmd, list):
-        cmd.extend(_cmd)
-    else:
-        cmd.extend(shlex.split(_cmd))
+    cmd = [iocage_path, "pkg", name] + _split_args(module, _cmd, 'cmd')
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -712,45 +768,64 @@ def jail_pkg(module, iocage_path, name, _cmd='info'):
     return _changed, _msg, out, err
 
 
-def jail_set(module, iocage_path, name, properties=None):
-    if properties is None:
-        properties = {}
-    _existing_props = _jail_get_properties(module, iocage_path, name)
+def jail_set(module, iocage_path, name, properties=None, existing_props=None, is_started=None):
+    if not properties:
+        return False, f"No properties specified for jail '{name}'.", "", "", {}
+
+    _existing_props = existing_props if existing_props is not None else _jail_get_properties(module, iocage_path, name)
     _props_to_be_changed = {}
+    diff = {}
 
     for prop_name, prop_val in properties.items():
         if prop_name not in _existing_props:
+            module.warn(f"Unknown property '{prop_name}' for jail '{name}' ignored.")
             continue
-        if _existing_props[prop_name] == '-' and not prop_val:
+        if prop_val is None:
+            continue
+        if _existing_props[prop_name] == '-' and prop_val == '':
             continue
 
-        _oval = _existing_props[prop_name]
-        if prop_val in (0, 'no', 'off', False):
-            formatted_val = "0"
-        elif prop_val in (1, 'yes', 'on', True):
-            formatted_val = "1"
-        elif isinstance(_oval, str):
-            formatted_val = 'none' if prop_val == '' else str(prop_val)
+        _oval = str(_existing_props[prop_name])
+        formatted_val = _normalize_prop_value(prop_val)
+
+        if isinstance(prop_val, bool) or prop_val in ('yes', 'on', 'no', 'off'):
+            _oval_cmp = '1' if _oval in ('1', 'yes', 'on') else ('0' if _oval in ('0', 'no', 'off') else _oval)
         else:
-            module.fail_json(msg=f"Unable to set attribute {prop_name} to {prop_val} for jail {name}")
+            _oval_cmp = _oval
 
-        if 'CHECK_NEW_JAIL' in _existing_props or (str(_oval) != str(formatted_val) and formatted_val is not None):
+        if _oval_cmp != formatted_val:
             _props_to_be_changed[prop_name] = formatted_val
+
+    out = ""
+    err = ""
 
     if _props_to_be_changed:
         _changed = True
-        need_restart = bool(RESTART_PROPERTIES.intersection(_props_to_be_changed.keys())) and jail_started(module, iocage_path, name)
+        diff = {
+            'before': {k: _existing_props[k] for k in _props_to_be_changed},
+            'after': dict(_props_to_be_changed),
+        }
+        started = is_started if is_started is not None else jail_started(module, iocage_path, name)
+        need_restart = bool(RESTART_PROPERTIES.intersection(_props_to_be_changed.keys())) and bool(started)
 
         cmd = [iocage_path, "set"] + _props_to_args(_props_to_be_changed) + [name]
 
         if not module.check_mode:
             if need_restart:
-                jail_stop(module, iocage_path, name)
-            rc, out, err = module.run_command(cmd)
-            if need_restart:
-                jail_start(module, iocage_path, name)
+                _stop_changed, _stop_msg, stop_out, stop_err = jail_stop(module, iocage_path, name)
+                out = _append_output(out, stop_out)
+                err = _append_output(err, stop_err)
+            rc, set_out, set_err = module.run_command(cmd)
+            out = _append_output(out, set_out)
+            err = _append_output(err, set_err)
             if rc != 0:
+                if need_restart:
+                    module.run_command([iocage_path, "start", name])
                 _command_fail(module, "properties not set.", cmd, rc, out, err)
+            if need_restart:
+                _stop_changed, _stop_msg, start_out, start_err = jail_start(module, iocage_path, name)
+                out = _append_output(out, start_out)
+                err = _append_output(err, start_err)
             _msg = f"properties {list(_props_to_be_changed.keys())} were set in jail '{name}'\n{' '.join(cmd)}"
         else:
             _msg = f"properties {list(_props_to_be_changed.keys())} would be set in jail '{name}'\n{' '.join(cmd)}\n{_props_to_be_changed}"
@@ -758,7 +833,7 @@ def jail_set(module, iocage_path, name, properties=None):
         _changed = False
         _msg = f"properties {list(properties.keys())} already set in jail '{name}'"
 
-    return _changed, _msg
+    return _changed, _msg, out, err, diff
 
 
 def jail_create(module, iocage_path, name=None, properties=None, clone_from_name=None,
@@ -767,6 +842,7 @@ def jail_create(module, iocage_path, name=None, properties=None, clone_from_name
     _changed = True
     _uuid = ""
     _uuid_short = ""
+    parsed_args = _split_args(module, args, 'args')
 
     if clone_from_name is None and clone_from_template is None:
         cmd = [iocage_path, "create"]
@@ -780,8 +856,7 @@ def jail_create(module, iocage_path, name=None, properties=None, clone_from_name
             cmd.append("-T")
         if pkglist:
             cmd.extend(["-p", pkglist])
-        if args:
-            cmd.extend(shlex.split(args))
+        cmd.extend(parsed_args)
 
     elif clone_from_template:
         cmd = [iocage_path, "create", "-t", clone_from_template]
@@ -789,15 +864,13 @@ def jail_create(module, iocage_path, name=None, properties=None, clone_from_name
             cmd.extend(["-n", name])
         if pkglist:
             cmd.extend(["-p", pkglist])
-        if args:
-            cmd.extend(shlex.split(args))
+        cmd.extend(parsed_args)
 
     elif clone_from_name:
         cmd = [iocage_path, "clone", clone_from_name]
         if name:
             cmd.extend(["-n", name])
-        if args:
-            cmd.extend(shlex.split(args))
+        cmd.extend(parsed_args)
 
     if properties:
         cmd.extend(_props_to_args(properties))
@@ -808,19 +881,29 @@ def jail_create(module, iocage_path, name=None, properties=None, clone_from_name
             _command_fail(module, "Jail not created.", cmd, rc, out, err)
         _msg = f"Jail was created.\n{' '.join(cmd)}\n{out}"
         if not name:
-            _uuid = out.split()[0]
+            match = UUID_RE.search(out)
+            if match:
+                _uuid = match.group(1)
+            elif out.split():
+                _uuid = out.split()[0]
+            else:
+                module.fail_json(msg=f"Unable to parse UUID from iocage output:\n{out}")
             _uuid_short = _uuid.split('-')[0]
             name = _uuid_short
             rename_cmd = [iocage_path, "rename", _uuid, _uuid_short]
-            rc, out, err = module.run_command(rename_cmd)
-            if rc != 0:
-                _command_fail(module, "Jail not renamed.", rename_cmd, rc, out, err)
+            r_rc, r_out, r_err = module.run_command(rename_cmd)
+            out = _append_output(out, r_out)
+            err = _append_output(err, r_err)
+            if r_rc != 0:
+                _command_fail(module, "Jail not renamed.", rename_cmd, r_rc, out, err)
         if not jail_exists(module, iocage_path, name):
             module.fail_json(msg=f"'{name}' not created ???\ncmd: {' '.join(cmd)}\nstdout:\n{out}\nstderr:\n{err}")
     else:
+        out = ""
+        err = ""
         _msg = f"Jail would be created.\n{' '.join(cmd)}"
 
-    return _changed, _msg, _uuid, _uuid_short
+    return _changed, _msg, out, err, _uuid, _uuid_short
 
 
 def jail_update(module, iocage_path, name):
@@ -837,17 +920,16 @@ def jail_update(module, iocage_path, name):
         else:
             _msg = f"Jail '{name}' was updated\n{out}"
     else:
+        out = ""
+        err = ""
         _msg = f"Jail '{name}' would be updated.\n{' '.join(cmd)}"
 
-    return _changed, _msg
+    return _changed, _msg, out, err
 
 
 def jail_destroy(module, iocage_path, name, args=""):
     _changed = True
-    cmd = [iocage_path, "destroy", "--force"]
-    if args:
-        cmd.extend(shlex.split(args))
-    cmd.append(name)
+    cmd = [iocage_path, "destroy", "--force"] + _split_args(module, args, 'args') + [name]
 
     if not module.check_mode:
         rc, out, err = module.run_command(cmd)
@@ -862,6 +944,18 @@ def jail_destroy(module, iocage_path, name, args=""):
         _msg = f"'{name}' would be destroyed.\n{' '.join(cmd)}"
 
     return _changed, _msg, out, err
+
+
+def _resolve_host_release(module):
+    """Determine FreeBSD RELEASE string from uname -r."""
+    uname_path = module.get_bin_path('uname', required=True)
+    rc, out, err = module.run_command([uname_path, "-r"])
+    if rc != 0:
+        module.fail_json(msg=f"Unable to run uname -r: {err}")
+    matches = re.match(r'^(\d+\.\d+)-(RELEASE|RC\d+).*', out.strip())
+    if matches:
+        return matches.group(1) + '-RELEASE'
+    module.fail_json(msg=f"Release not recognized: {out}")
 
 
 def run_module():
@@ -892,8 +986,9 @@ def run_module():
     iocage_path = module.get_bin_path('iocage', required=True)
 
     p = module.params
+    state = p['state']
     name = p['name']
-    properties = p['properties']
+    properties = dict(p['properties']) if p['properties'] is not None else None
     cmd = p['cmd']
     args = p['args']
     clone_from = p['clone_from']
@@ -904,92 +999,117 @@ def run_module():
     components = p['components']
     pkglist = p['pkglist']
 
-    _changed = False
+    parsed_args = _split_args(module, args, 'args')
+    has_rc_arg = '--rc' in parsed_args
+
+    changed = False
     out = ""
     err = ""
+    diff = {}
     facts = _get_iocage_facts(module, iocage_path, 'all')
     facts['iocage_states'] = module_args['state']['choices']
 
-    if p['state'] == 'facts':
-        result = dict(
+    if state == 'facts':
+        module.exit_json(
             ansible_facts=facts,
-            changed=_changed,
+            changed=changed,
             msg="",
             stdout=out,
             stderr=err,
         )
-        module.exit_json(**result)
 
     jails = {}
     jails.update(facts['iocage_jails'])
     jails.update(facts['iocage_templates'])
 
     # Input validation
-    if p['state'] in ('started', 'stopped', 'restarted', 'get', 'set', 'exec', 'pkg', 'absent') and name is None:
-        module.fail_json(msg=f"name needed for state {p['state']}")
+    if state in ('restarted', 'get', 'set', 'exec', 'pkg', 'absent') and not name:
+        module.fail_json(msg=f"name needed for state {state}")
 
-    if p['state'] in ('started', 'stopped', 'restarted'):
+    if state in ('started', 'stopped') and not name and not has_rc_arg:
+        module.fail_json(msg=f"name needed for state {state}")
+
+    if state in ('started', 'stopped', 'restarted') and name:
         if name != 'ALL' and name not in jails:
             module.fail_json(msg=f"Jail '{name}' doesn't exist.")
 
-    if p['state'] in ('get', 'set', 'exec', 'pkg') and name not in jails:
+    if state in ('get', 'set', 'exec', 'pkg') and name not in jails:
         module.fail_json(msg=f"Jail '{name}' doesn't exist.")
+
+    if state in ('exec', 'pkg'):
+        if not cmd:
+            module.fail_json(msg=f"cmd needed for state {state}")
+        if jails[name]['state'] != 'up':
+            module.fail_json(msg=f"Jail '{name}' not running.")
+
+    if state == 'cloned' and not clone_from:
+        module.fail_json(msg="clone_from needed for state cloned")
+
+    if clone_from and state in ('basejail', 'thickjail'):
+        module.fail_json(msg=f"clone_from cannot be used with state {state}")
 
     if name and bupdate and name not in jails:
         module.fail_json(msg=f"Jail '{name}' doesn't exist.")
 
-    if p['state'] in ('exec', 'pkg') and jails[name]['state'] != 'up':
-        module.fail_json(msg=f"Jail '{name}' not running.")
-
-    if p['state'] in ('basejail', 'thickjail', 'template', 'fetched', 'present') or bupdate:
+    if state in ('basejail', 'thickjail', 'template', 'fetched', 'present') or bupdate:
         if not release:
-            rc, out, err = module.run_command(["uname", "-r"])
-            if rc != 0:
-                module.fail_json(msg="Unable to run uname -r ???")
-            matches = re.match(r'^(\d+\.\d+)-(RELEASE|RC\d+).*', out.strip())
-            if matches:
-                release = matches.group(1) + '-RELEASE'
-            else:
-                module.fail_json(msg=f"Release not recognized: {out}")
+            release = _resolve_host_release(module)
 
     msgs = []
     _uuid = ''
     _uuid_short = ''
 
-    if p['state'] == 'started':
+    if state == 'started':
         if name == 'ALL' and _all_jails_started(facts):
             msgs.append("All jails already started.")
-        elif name != 'ALL' and jails[name]['state'] == 'up':
+        elif not name and has_rc_arg and _all_jails_started(facts, rc_only=True):
+            msgs.append("All jails with boot=on already started.")
+        elif name and name != 'ALL' and jails[name]['state'] == 'up':
             msgs.append(f"Jail '{name}' already started.")
         else:
-            _changed, _msg, out, err = jail_start(module, iocage_path, name, args)
+            op_changed, _msg, op_out, op_err = jail_start(module, iocage_path, name, args)
+            changed = changed or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
-        if not module.check_mode:
+        if changed and not module.check_mode:
             facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
             jails.update(facts['iocage_jails'])
             if name == 'ALL' and not _all_jails_started(facts):
                 module.fail_json(msg=f"ALL jails are not started.\n{out}\n{err}")
-            elif name != 'ALL' and jails[name]['state'] != 'up':
+            elif not name and has_rc_arg and not _all_jails_started(facts, rc_only=True):
+                module.fail_json(msg=f"Jails with boot=on are not started.\n{out}\n{err}")
+            elif name and name != 'ALL' and jails[name]['state'] != 'up':
                 module.fail_json(msg=f"Jail '{name}' is not started.\n{out}\n{err}")
 
-    elif p['state'] == 'stopped':
+    elif state == 'stopped':
         if name == 'ALL' and _all_jails_stopped(facts):
             msgs.append("All jails already stopped.")
-        elif name != 'ALL' and jails[name]['state'] == 'down':
+        elif not name and has_rc_arg and _all_jails_stopped(facts, rc_only=True):
+            msgs.append("All jails with boot=on already stopped.")
+        elif name and name != 'ALL' and jails[name]['state'] == 'down':
             msgs.append(f"Jail '{name}' already stopped.")
         else:
-            _changed, _msg, out, err = jail_stop(module, iocage_path, name, args)
+            op_changed, _msg, op_out, op_err = jail_stop(module, iocage_path, name, args)
+            changed = changed or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
-        if not module.check_mode:
+        if changed and not module.check_mode:
             facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
             jails.update(facts['iocage_jails'])
             if name == 'ALL' and not _all_jails_stopped(facts):
                 module.fail_json(msg=f"ALL jails are not stopped.\n{out}\n{err}")
-            elif name != 'ALL' and jails[name]['state'] != 'down':
+            elif not name and has_rc_arg and not _all_jails_stopped(facts, rc_only=True):
+                module.fail_json(msg=f"Jails with boot=on are not stopped.\n{out}\n{err}")
+            elif name and name != 'ALL' and jails[name]['state'] != 'down':
                 module.fail_json(msg=f"Jail '{name}' is not stopped.\n{out}\n{err}")
 
-    elif p['state'] == 'restarted':
-        _changed, _msg, out, err = jail_restart(module, iocage_path, name, args)
+    elif state == 'restarted':
+        op_changed, _msg, op_out, op_err = jail_restart(module, iocage_path, name, args)
+        changed = changed or op_changed
+        out = _append_output(out, op_out)
+        err = _append_output(err, op_err)
         msgs.append(_msg)
         if not module.check_mode:
             facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
@@ -999,17 +1119,28 @@ def run_module():
             elif name != 'ALL' and jails[name]['state'] != 'up':
                 module.fail_json(msg=f"Restarting jail '{name}' failed.\n{out}\n{err}")
 
-    elif p['state'] == 'exec':
-        _changed, _msg, out, err = jail_exec(module, iocage_path, name, user, cmd)
+    elif state == 'exec':
+        op_changed, _msg, op_out, op_err = jail_exec(module, iocage_path, name, user, cmd)
+        changed = changed or op_changed
+        out = _append_output(out, op_out)
+        err = _append_output(err, op_err)
         msgs.append(_msg)
 
-    elif p['state'] == 'pkg':
-        _changed, _msg, out, err = jail_pkg(module, iocage_path, name, cmd)
+    elif state == 'pkg':
+        op_changed, _msg, op_out, op_err = jail_pkg(module, iocage_path, name, cmd)
+        changed = changed or op_changed
+        out = _append_output(out, op_out)
+        err = _append_output(err, op_err)
         msgs.append(_msg)
 
-    elif p['state'] == 'fetched':
+    elif state == 'fetched':
         if bupdate or release not in facts['iocage_releases']:
-            _changed, _msg, out, err = release_fetch(module, iocage_path, bupdate, release, components, None, args)
+            op_changed, _msg, op_out, op_err = release_fetch(
+                module, iocage_path, bupdate, release, components, None, args
+            )
+            changed = changed or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
             if not module.check_mode:
                 facts['iocage_releases'] = _get_iocage_facts(module, iocage_path, 'releases')
@@ -1020,7 +1151,12 @@ def run_module():
 
         if plugin:
             if bupdate or plugin not in facts['iocage_plugins']:
-                _changed, _msg, out, err = release_fetch(module, iocage_path, bupdate, None, None, plugin, args)
+                op_changed, _msg, op_out, op_err = release_fetch(
+                    module, iocage_path, bupdate, None, None, plugin, args
+                )
+                changed = changed or op_changed
+                out = _append_output(out, op_out)
+                err = _append_output(err, op_err)
                 msgs.append(_msg)
                 if not module.check_mode:
                     facts['iocage_plugins'] = _get_iocage_facts(module, iocage_path, 'plugins')
@@ -1029,52 +1165,68 @@ def run_module():
             else:
                 msgs.append(f"Plugin {plugin} already fetched.")
 
-    elif p['state'] == 'get':
-        facts['iocage_properties'] = _jail_get_properties(module, iocage_path, name)
+    elif state == 'get':
+        facts['iocage_properties'] = jails[name]['properties']
 
-    elif p['state'] == 'set':
-        _changed, _msg = jail_set(module, iocage_path, name, properties)
+    elif state == 'set':
+        op_changed, _msg, op_out, op_err, diff = jail_set(
+            module,
+            iocage_path,
+            name,
+            properties,
+            existing_props=jails[name]['properties'],
+            is_started=(jails[name]['state'] == 'up'),
+        )
+        changed = changed or op_changed
+        out = _append_output(out, op_out)
+        err = _append_output(err, op_err)
         msgs.append(_msg)
-        if not module.check_mode:
-            facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
+        if changed and not module.check_mode:
+            if name in facts['iocage_templates']:
+                facts['iocage_templates'] = _get_iocage_facts(module, iocage_path, 'templates')
+            else:
+                facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
 
-    elif p['state'] in ('present', 'cloned', 'template', 'basejail', 'thickjail'):
+    elif state in ('present', 'cloned', 'template', 'basejail', 'thickjail'):
         do_basejail = False
         do_thickjail = False
         clone_from_name = None
         clone_from_template = None
+        created_or_updated = False
 
-        if p['state'] != 'cloned' and release not in facts['iocage_releases']:
-            _changed, _msg = release_fetch(module, iocage_path, bupdate, release, components)
+        if state != 'cloned' and release not in facts['iocage_releases']:
+            op_changed, _msg, op_out, op_err = release_fetch(module, iocage_path, bupdate, release, components)
+            changed = changed or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
-            if _changed:
+            if op_changed and not module.check_mode:
                 facts['iocage_releases'] = _get_iocage_facts(module, iocage_path, 'releases')
 
-        if p['state'] == 'template':
+        if state == 'template':
             if properties is None:
                 properties = {}
             properties['template'] = 1
             properties['boot'] = 0
-
-        elif p['state'] == 'basejail':
+        elif state == 'basejail':
             do_basejail = True
-
-        elif p['state'] == 'thickjail':
+        elif state == 'thickjail':
             do_thickjail = True
 
-        elif clone_from:
+        if clone_from:
             if clone_from in facts['iocage_jails']:
                 clone_from_name = clone_from
             elif clone_from in facts['iocage_templates']:
                 clone_from_template = clone_from
+            elif module.check_mode:
+                clone_from_template = clone_from
+                msgs.append(f"Jail would be cloned from (nonexisting) jail or template '{clone_from}'")
             else:
-                if module.check_mode:
-                    msgs.append(f"Jail would be cloned from (nonexisting) jail or template '{clone_from}'")
-                else:
-                    module.fail_json(msg=f"Unable to create jail.\nbasejail '{clone_from}' doesn't exist.")
+                module.fail_json(msg=f"Unable to create jail.\nbasejail '{clone_from}' doesn't exist.")
 
-        if name not in jails:
-            _changed, _msg, _uuid, _uuid_short = jail_create(
+        target_name = name
+        if not name or name not in jails:
+            op_changed, _msg, op_out, op_err, _uuid, _uuid_short = jail_create(
                 module,
                 iocage_path,
                 name=name,
@@ -1087,38 +1239,71 @@ def run_module():
                 pkglist=pkglist,
                 args=args,
             )
+            changed = changed or op_changed
+            created_or_updated = created_or_updated or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
+            if not target_name:
+                target_name = _uuid_short
         else:
             msgs.append("Jail already exists.")
-            _changed, _msg = jail_set(module, iocage_path, name, properties)
-            if _changed:
+            op_changed, _msg, op_out, op_err, diff = jail_set(
+                module,
+                iocage_path,
+                name,
+                properties,
+                existing_props=jails[name]['properties'],
+                is_started=(jails[name]['state'] == 'up'),
+            )
+            if op_changed:
+                changed = True
+                created_or_updated = True
+                out = _append_output(out, op_out)
+                err = _append_output(err, op_err)
                 msgs.append(_msg)
 
         if bupdate:
             if release not in facts['iocage_releases']:
-                _changed, _msg = release_fetch(module, iocage_path, bupdate, release, components)
-                if _changed:
-                    msgs.append(_msg)
+                op_changed, _msg, op_out, op_err = release_fetch(module, iocage_path, bupdate, release, components)
+                changed = changed or op_changed
+                out = _append_output(out, op_out)
+                err = _append_output(err, op_err)
+                msgs.append(_msg)
+                if op_changed and not module.check_mode:
                     facts['iocage_releases'] = _get_iocage_facts(module, iocage_path, 'releases')
-            _changed, _msg = jail_update(module, iocage_path, name)
-            msgs.append(_msg)
+            if target_name:
+                op_changed, _msg, op_out, op_err = jail_update(module, iocage_path, target_name)
+                changed = changed or op_changed
+                created_or_updated = created_or_updated or op_changed
+                out = _append_output(out, op_out)
+                err = _append_output(err, op_err)
+                msgs.append(_msg)
 
-        if _changed:
-            if p['state'] == 'template':
+        if created_or_updated and not module.check_mode:
+            if state == 'template':
                 facts['iocage_templates'] = _get_iocage_facts(module, iocage_path, 'templates')
+                if name in facts['iocage_jails']:
+                    facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
             else:
                 facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
 
-    elif p['state'] == 'absent':
+    elif state == 'absent':
         if name not in jails:
             msgs.append(f"'{name}' already destroyed.")
         else:
             if jails[name]['state'] == 'up':
-                _changed, _msg, out, err = jail_stop(module, iocage_path, name)
+                op_changed, _msg, op_out, op_err = jail_stop(module, iocage_path, name)
+                changed = changed or op_changed
+                out = _append_output(out, op_out)
+                err = _append_output(err, op_err)
                 msgs.append(_msg)
-            _changed, _msg, out, err = jail_destroy(module, iocage_path, name, args)
+            op_changed, _msg, op_out, op_err = jail_destroy(module, iocage_path, name, args)
+            changed = changed or op_changed
+            out = _append_output(out, op_out)
+            err = _append_output(err, op_err)
             msgs.append(_msg)
-        if not module.check_mode:
+        if changed and not module.check_mode:
             facts['iocage_jails'] = _get_iocage_facts(module, iocage_path, 'jails')
             facts['iocage_templates'] = _get_iocage_facts(module, iocage_path, 'templates')
             if name in facts['iocage_jails'] or name in facts['iocage_templates']:
@@ -1126,11 +1311,13 @@ def run_module():
 
     result = dict(
         ansible_facts=facts,
-        changed=_changed,
+        changed=changed,
         msg=", ".join(msgs),
         stdout=out,
         stderr=err,
     )
+    if diff:
+        result['diff'] = diff
     if _uuid:
         result['uuid'] = _uuid
         result['uuid_short'] = _uuid_short
